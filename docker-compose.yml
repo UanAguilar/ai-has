@@ -1,0 +1,35 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: ai-has-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - WORKFLOW_WEBHOOK_URL=http://n8n:5678/webhook/ai-has
+    volumes:
+      - ./kb_docs:/app/kb_docs
+      - ./chroma_data:/app/chroma_data
+      - ./frontend:/app/frontend
+      - ./workflows:/app/workflows
+      - ./ai_has.db:/app/ai_has.db
+    depends_on:
+      - n8n
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: ai-has-n8n
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_HOST=localhost
+      - N8N_PORT=5678
+      - WEBHOOK_URL=http://localhost:5678/
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+volumes:
+  n8n_data:
