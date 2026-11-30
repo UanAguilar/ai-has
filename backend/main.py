@@ -1,19 +1,21 @@
 import json
 import os
 import time
-import urllib.error
-import urllib.request
 from typing import Literal, Optional
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.database import get_connection, init_db
+from backend.llm_reply import generate_helpdesk_reply
 from backend.rag import index_kb_docs, retrieve_context
 from workflows.automation_runner import dispatch_ticket_workflow
 
-app = FastAPI(title="AI-HAS Backend API", version="0.4.0")
+load_dotenv()
 
-from fastapi.middleware.cors import CORSMiddleware
+app = FastAPI(title="AI-HAS Backend API", version="0.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -104,68 +106,28 @@ def classify_intent(text: str) -> IntentType:
     return "kb_qa"
 
 
-def _synthesize_with_llm(user_message: str, intent: IntentType, matches: list[dict]) -> Optional[str]:
-    api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    if not api_key or not matches:
-        return None
-
-    base_url = os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    model = os.getenv("LLM_MODEL", "gpt-4o-mini")
-
-    context_blocks = "\n\n".join(
-        f"[{m['source']} | {m['section']}]\n{m['content']}" for m in matches
-    )
-    payload = {
-        "model": model,
-        "temperature": 0.2,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are an enterprise IT helpdesk assistant. Answer concisely using ONLY "
-                    "the provided SOP context and cite the SOP filename."
-                ),
-            },
-            {
-                "role": "user",
-                "content": f"Intent: {intent}\nUser Question: {user_message}\n\nSOP Context:\n{context_blocks}",
-            },
-        ],
-    }
-
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            return body["choices"][0]["message"]["content"].strip()
-    except (urllib.error.URLError, KeyError, IndexError, TimeoutError):
-        return None
-
-
 def build_grounded_reply(intent: IntentType, matches: list[dict], user_message: str = "") -> str:
-    llm_reply = _synthesize_with_llm(user_message, intent, matches)
-    if llm_reply:
-        return llm_reply
-
     if not matches:
-        return (
-            f"Classified as '{intent}'. No matching SOP excerpts found yet; "
-            "consider escalating to a human IT agent."
+        fallback_text = (
+            "I'm sorry, I'm an IT helpdesk assistant, and this question is outside my scope. "
+            "Please ask about IT support, VPN troubleshooting, password/MFA resets, or software access."
         )
-    top = matches[0]
-    excerpt = " ".join(line.strip() for line in top["content"].splitlines()[1:] if line.strip())
-    return (
-        f"[{intent}] Based on {top['source']} ({top['section']}): "
-        f"{excerpt[:320]}{'...' if len(excerpt) > 320 else ''}"
-    )
+    else:
+        top = matches[0]
+        excerpt = " ".join(line.strip() for line in top["content"].splitlines()[1:] if line.strip())
+        fallback_text = (
+            f"[{intent}] Based on {top['source']} ({top['section']}): "
+            f"{excerpt[:320]}{'...' if len(excerpt) > 320 else ''}"
+        )
+
+    if os.getenv("GEMINI_API_KEY"):
+        return generate_helpdesk_reply(
+            user_message=user_message,
+            sop_hits=matches,
+            fallback_text=fallback_text,
+        )
+
+    return fallback_text
 
 
 def create_ticket_row(
@@ -395,6 +357,7 @@ def list_chat_logs(limit: int = 20) -> list[ChatLogRecord]:
         results.append(ChatLogRecord(**item))
     return results
 
+
 @app.get("/api/v1/workflows")
 def list_workflow_events(limit: int = 20) -> list[dict]:
     from pathlib import Path
@@ -406,6 +369,5 @@ def list_workflow_events(limit: int = 20) -> list[dict]:
     events = [json.loads(line) for line in reversed(lines[-limit:])]
     return events
 
-from fastapi.staticfiles import StaticFiles
 
 app.mount("/", StaticFiles(directory="frontend", html=True), name="frontend")
